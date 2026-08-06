@@ -1,8 +1,10 @@
 using System.Collections.ObjectModel;
+using System.IO;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Data;
+using Microsoft.Win32;
 using SqlTableCleaner.Helpers;
 using SqlTableCleaner.Models;
 using SqlTableCleaner.Services;
@@ -11,75 +13,35 @@ namespace SqlTableCleaner.ViewModels;
 
 public sealed class MainWindowViewModel : INotifyPropertyChanged
 {
-    private readonly AppSettingsService _settingsService = new();
-    private readonly DatabaseService _databaseService = new();
-    private readonly TableDependencySorter _dependencySorter = new();
-    private AppSettings _settings;
-    private DeleteHistoryLogger _historyLogger;
-    private string _server = string.Empty;
-    private string _database = string.Empty;
-    private string _user = string.Empty;
-    private string _password = string.Empty;
+    private readonly OcelotFileService _fileService = new();
+    private OcelotDocument? _document;
     private string _searchText = string.Empty;
-    private string _connectionStatus = "Not connected";
-    private string _logText = string.Empty;
-    private bool _isConnected;
-    private bool _isBusy;
-    private ClearActionType _selectedActionType = ClearActionType.Delete;
+    private string _statusText = "Mở file Ocelot.json để bắt đầu.";
+    private string _filePathDisplay = "(chưa mở file)";
+    private OcelotRouteRow? _selectedRoute;
 
     public MainWindowViewModel()
     {
-        _settings = _settingsService.Load();
-        _historyLogger = new DeleteHistoryLogger(_settings.Logging.HistoryFilePath);
+        Routes = [];
+        RoutesView = CollectionViewSource.GetDefaultView(Routes);
+        RoutesView.Filter = FilterRoute;
 
-        Server = _settings.Connection.Server;
-        Database = _settings.Connection.Database;
-        User = _settings.Connection.User;
-        Password = _settings.Connection.Password;
-
-        TablesView = CollectionViewSource.GetDefaultView(Tables);
-        TablesView.Filter = FilterTable;
-
-        TestConnectionCommand = new AsyncRelayCommand(_ => TestConnectionAsync(), _ => !IsBusy);
-        RefreshCommand = new AsyncRelayCommand(_ => LoadTablesAsync(), _ => IsConnected && !IsBusy);
-        ClearSelectedCommand = new AsyncRelayCommand(_ => ClearSelectedTablesAsync(), _ => IsConnected && !IsBusy);
-        SelectAllCommand = new RelayCommand(_ => SetSelectionForVisibleTables(true), _ => IsConnected && !IsBusy);
-        DeselectAllCommand = new RelayCommand(_ => SetSelectionForVisibleTables(false), _ => IsConnected && !IsBusy);
+        OpenFileCommand = new RelayCommand(_ => OpenFile());
+        SaveFileCommand = new RelayCommand(_ => SaveFile(), _ => HasOpenFile);
+        SaveAsFileCommand = new RelayCommand(_ => SaveAsFile(), _ => HasOpenFile);
+        AddRouteCommand = new RelayCommand(_ => AddRoute(), _ => HasOpenFile);
+        DeleteRouteCommand = new RelayCommand(_ => DeleteSelectedRoutes(), _ => HasOpenFile && SelectedRoute is not null);
     }
 
-    public ObservableCollection<TableInfo> Tables { get; } = [];
-    public ICollectionView TablesView { get; }
-    public IReadOnlyList<ClearActionType> ActionTypes { get; } = [ClearActionType.Delete, ClearActionType.Truncate];
+    public ObservableCollection<OcelotRouteRow> Routes { get; }
 
-    public AsyncRelayCommand TestConnectionCommand { get; }
-    public AsyncRelayCommand RefreshCommand { get; }
-    public AsyncRelayCommand ClearSelectedCommand { get; }
-    public RelayCommand SelectAllCommand { get; }
-    public RelayCommand DeselectAllCommand { get; }
+    public ICollectionView RoutesView { get; }
 
-    public string Server
-    {
-        get => _server;
-        set => SetField(ref _server, value);
-    }
-
-    public string Database
-    {
-        get => _database;
-        set => SetField(ref _database, value);
-    }
-
-    public string User
-    {
-        get => _user;
-        set => SetField(ref _user, value);
-    }
-
-    public string Password
-    {
-        get => _password;
-        set => SetField(ref _password, value);
-    }
+    public RelayCommand OpenFileCommand { get; }
+    public RelayCommand SaveFileCommand { get; }
+    public RelayCommand SaveAsFileCommand { get; }
+    public RelayCommand AddRouteCommand { get; }
+    public RelayCommand DeleteRouteCommand { get; }
 
     public string SearchText
     {
@@ -88,256 +50,216 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         {
             if (SetField(ref _searchText, value))
             {
-                TablesView.Refresh();
+                RoutesView.Refresh();
             }
         }
     }
 
-    public string ConnectionStatus
+    public string StatusText
     {
-        get => _connectionStatus;
-        set => SetField(ref _connectionStatus, value);
+        get => _statusText;
+        set => SetField(ref _statusText, value);
     }
 
-    public string LogText
+    public string FilePathDisplay
     {
-        get => _logText;
-        set => SetField(ref _logText, value);
+        get => _filePathDisplay;
+        set => SetField(ref _filePathDisplay, value);
     }
 
-    public bool IsConnected
+    public OcelotRouteRow? SelectedRoute
     {
-        get => _isConnected;
+        get => _selectedRoute;
         set
         {
-            if (SetField(ref _isConnected, value))
+            if (SetField(ref _selectedRoute, value))
             {
-                RaiseCommandStates();
+                DeleteRouteCommand.RaiseCanExecuteChanged();
             }
         }
     }
 
-    public bool IsBusy
-    {
-        get => _isBusy;
-        set
-        {
-            if (SetField(ref _isBusy, value))
-            {
-                RaiseCommandStates();
-            }
-        }
-    }
-
-    public ClearActionType SelectedActionType
-    {
-        get => _selectedActionType;
-        set => SetField(ref _selectedActionType, value);
-    }
+    public bool HasOpenFile => _document is not null;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    private async Task TestConnectionAsync()
+    private void OpenFile()
     {
-        IsBusy = true;
-        try
+        var dialog = new OpenFileDialog
         {
-            ApplyConnectionSettingsFromUi();
-            ConnectionStatus = "Testing connection...";
-            await _databaseService.TestConnectionAsync(_settings.Connection);
-            _settingsService.Save(_settings);
+            Title = "Mở Ocelot.json",
+            Filter = "Ocelot JSON (*.json)|*.json|All files (*.*)|*.*",
+            CheckFileExists = true
+        };
 
-            IsConnected = true;
-            ConnectionStatus = $"Connected to {_settings.Connection.Server}/{_settings.Connection.Database}";
-            AppendLog("Connection successful.");
-            await LoadTablesAsync();
-        }
-        catch (Exception ex)
-        {
-            IsConnected = false;
-            ConnectionStatus = "Connection failed";
-            AppendLog($"Connection failed: {ex.Message}");
-            MessageBox.Show(ex.Message, "Connection failed", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
-        finally
-        {
-            IsBusy = false;
-        }
-    }
-
-    private async Task LoadTablesAsync()
-    {
-        if (!IsConnected)
+        if (dialog.ShowDialog(Application.Current.MainWindow) != true)
         {
             return;
         }
 
-        IsBusy = true;
         try
         {
-            Tables.Clear();
-            var tables = await _databaseService.GetTablesAsync(_settings.Connection, _settings.Safety.BlockedTables);
-            foreach (var table in tables)
+            var document = _fileService.Load(dialog.FileName);
+            Routes.Clear();
+            foreach (var row in document.Rows)
             {
-                Tables.Add(table);
+                HookRouteChanges(row);
+                Routes.Add(row);
             }
 
-            TablesView.Refresh();
-            AppendLog($"Loaded {Tables.Count} user tables. Blocked tables cannot be selected.");
+            _document = document;
+            FilePathDisplay = _document.FilePath ?? dialog.FileName;
+            StatusText = $"Đã mở {_document.Rows.Count} route. Chỉnh sửa trực tiếp trên lưới, sau đó Lưu.";
+            SearchText = string.Empty;
+            RoutesView.Refresh();
+            RaiseCommandStates();
         }
         catch (Exception ex)
         {
-            AppendLog($"Refresh failed: {ex.Message}");
-            MessageBox.Show(ex.Message, "Refresh failed", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
-        finally
-        {
-            IsBusy = false;
+            var detail = ex.InnerException is null ? ex.Message : $"{ex.Message}{Environment.NewLine}{ex.InnerException.Message}";
+            MessageBox.Show(detail, "Không mở được file", MessageBoxButton.OK, MessageBoxImage.Error);
+            StatusText = $"Mở file thất bại: {detail}";
         }
     }
 
-    private async Task ClearSelectedTablesAsync()
+    private void SaveFile()
     {
-        var selectedTables = Tables.Where(table => table.IsSelected && !table.IsBlocked).ToList();
-        if (selectedTables.Count == 0)
+        if (_document?.FilePath is null)
         {
-            MessageBox.Show("Please select at least one table.", "No table selected", MessageBoxButton.OK, MessageBoxImage.Warning);
+            SaveAsFile();
             return;
         }
 
-        var totalRows = selectedTables.Sum(table => table.RowCount);
-        var confirmation = $"You are about to run {SelectedActionType} on {selectedTables.Count} table(s), current total rows: {totalRows:N0}.\n\nThis cannot be undone. Continue?";
-        if (MessageBox.Show(confirmation, "Confirm clear data", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
-        {
-            AppendLog("Clear cancelled by user.");
-            return;
-        }
-
-        IsBusy = true;
-        try
-        {
-            var orderedTables = selectedTables;
-            if (SelectedActionType == ClearActionType.Delete)
-            {
-                var relations = await _databaseService.GetForeignKeysAsync(_settings.Connection);
-                orderedTables = _dependencySorter.SortForDelete(selectedTables, relations).ToList();
-                AppendLog("DELETE order prepared by foreign-key dependency: child tables first.");
-            }
-
-            foreach (var table in orderedTables)
-            {
-                await ClearSingleTableAsync(table);
-            }
-        }
-        finally
-        {
-            IsBusy = false;
-        }
+        SaveToPath(_document.FilePath);
     }
 
-    private async Task ClearSingleTableAsync(TableInfo table)
+    private void SaveAsFile()
     {
-        var deletedAt = DateTime.Now;
-        var deletedBy = Environment.UserName;
-        long rowCountBefore = 0;
+        if (_document is null)
+        {
+            return;
+        }
+
+        var dialog = new SaveFileDialog
+        {
+            Title = "Lưu Ocelot.json",
+            Filter = "Ocelot JSON (*.json)|*.json|All files (*.*)|*.*",
+            FileName = Path.GetFileName(_document.FilePath ?? "ocelot.json"),
+            AddExtension = true,
+            DefaultExt = ".json"
+        };
+
+        if (dialog.ShowDialog() != true)
+        {
+            return;
+        }
+
+        SaveToPath(dialog.FileName);
+    }
+
+    private void SaveToPath(string path)
+    {
+        if (_document is null)
+        {
+            return;
+        }
 
         try
         {
-            table.Status = "Counting rows...";
-            rowCountBefore = await _databaseService.GetRowCountAsync(_settings.Connection, table);
-            table.RowCount = rowCountBefore;
-
-            table.Status = "Clearing...";
-            await _databaseService.ClearTableAsync(_settings.Connection, table, SelectedActionType);
-
-            table.RowCount = 0;
-            table.Status = "Success";
-            AppendLog($"{SelectedActionType} {table.FullName}: success, rows before clear {rowCountBefore:N0}.");
-
-            await _historyLogger.AppendAsync(new ClearResult
-            {
-                TableName = table.FullName,
-                ActionType = SelectedActionType,
-                RowCountBeforeDelete = rowCountBefore,
-                DeletedAt = deletedAt,
-                DeletedBy = deletedBy,
-                Status = "Success"
-            });
+            _document.ReplaceRows(Routes);
+            _fileService.Save(_document, path);
+            FilePathDisplay = _document.FilePath ?? path;
+            StatusText = $"Đã lưu {Routes.Count} route vào {path}";
         }
         catch (Exception ex)
         {
-            var message = BuildUserFriendlyError(ex);
-            table.Status = "Failed";
-            AppendLog($"{SelectedActionType} {table.FullName}: failed. {message}");
-
-            await _historyLogger.AppendAsync(new ClearResult
-            {
-                TableName = table.FullName,
-                ActionType = SelectedActionType,
-                RowCountBeforeDelete = rowCountBefore,
-                DeletedAt = deletedAt,
-                DeletedBy = deletedBy,
-                Status = "Failed",
-                ErrorMessage = message
-            });
+            MessageBox.Show(ex.Message, "Lưu file thất bại", MessageBoxButton.OK, MessageBoxImage.Error);
+            StatusText = $"Lưu thất bại: {ex.Message}";
         }
     }
 
-    private static string BuildUserFriendlyError(Exception ex)
+    private void AddRoute()
     {
-        if (ex is Microsoft.Data.SqlClient.SqlException sqlException)
+        if (_document is null)
         {
-            var hasForeignKeyError = sqlException.Errors.Cast<Microsoft.Data.SqlClient.SqlError>()
-                .Any(error => error.Number is 547 or 4712 or 3726);
-
-            if (hasForeignKeyError)
-            {
-                return $"Foreign-key constraint blocked this action. SQL Server message: {sqlException.Message}";
-            }
+            return;
         }
 
-        return ex.Message;
+        var row = OcelotRouteRow.CreateDefault();
+        HookRouteChanges(row);
+        Routes.Insert(0, row);
+        _document.MarkDirty();
+        SelectedRoute = row;
+        RoutesView.Refresh();
+        StatusText = "Đã thêm route mới. Nhớ Lưu để ghi ra file.";
     }
 
-    private void SetSelectionForVisibleTables(bool isSelected)
+    private void DeleteSelectedRoutes()
     {
-        foreach (var table in TablesView.Cast<TableInfo>().Where(table => !table.IsBlocked))
+        if (_document is null || SelectedRoute is null)
         {
-            table.IsSelected = isSelected;
+            return;
+        }
+
+        var upstream = SelectedRoute.UpstreamPathTemplate;
+        var confirm = MessageBox.Show(
+            $"Xóa route \"{upstream}\" khỏi danh sách? (Cần Lưu để ghi ra file.)",
+            "Xác nhận xóa",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        UnhookRouteChanges(SelectedRoute);
+        Routes.Remove(SelectedRoute);
+        _document.MarkDirty();
+        SelectedRoute = null;
+        RoutesView.Refresh();
+        StatusText = $"Còn {Routes.Count} route. Nhớ Lưu nếu muốn ghi thay đổi ra file.";
+        DeleteRouteCommand.RaiseCanExecuteChanged();
+    }
+
+    private void HookRouteChanges(OcelotRouteRow row)
+    {
+        row.PropertyChanged += OnRoutePropertyChanged;
+    }
+
+    private void UnhookRouteChanges(OcelotRouteRow row)
+    {
+        row.PropertyChanged -= OnRoutePropertyChanged;
+    }
+
+    private void OnRoutePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        _document?.MarkDirty();
+        if (e.PropertyName is nameof(OcelotRouteRow.SearchText) or nameof(OcelotRouteRow.UpstreamPathTemplate)
+            or nameof(OcelotRouteRow.DownstreamPathTemplate) or nameof(OcelotRouteRow.Host))
+        {
+            RoutesView.Refresh();
         }
     }
 
-    private bool FilterTable(object item)
+    private bool FilterRoute(object item)
     {
-        if (item is not TableInfo table || string.IsNullOrWhiteSpace(SearchText))
+        if (item is not OcelotRouteRow route || string.IsNullOrWhiteSpace(SearchText))
         {
             return true;
         }
 
-        return table.FullName.Contains(SearchText, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private void ApplyConnectionSettingsFromUi()
-    {
-        _settings.Connection.Server = Server.Trim();
-        _settings.Connection.Database = Database.Trim();
-        _settings.Connection.User = User.Trim();
-        _settings.Connection.Password = Password;
-        _historyLogger = new DeleteHistoryLogger(_settings.Logging.HistoryFilePath);
-    }
-
-    private void AppendLog(string message)
-    {
-        LogText += $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}";
+        return route.SearchText.Contains(SearchText, StringComparison.OrdinalIgnoreCase);
     }
 
     private void RaiseCommandStates()
     {
-        TestConnectionCommand.RaiseCanExecuteChanged();
-        RefreshCommand.RaiseCanExecuteChanged();
-        ClearSelectedCommand.RaiseCanExecuteChanged();
-        SelectAllCommand.RaiseCanExecuteChanged();
-        DeselectAllCommand.RaiseCanExecuteChanged();
+        OpenFileCommand.RaiseCanExecuteChanged();
+        SaveFileCommand.RaiseCanExecuteChanged();
+        SaveAsFileCommand.RaiseCanExecuteChanged();
+        AddRouteCommand.RaiseCanExecuteChanged();
+        DeleteRouteCommand.RaiseCanExecuteChanged();
+        OnPropertyChanged(nameof(HasOpenFile));
     }
 
     private bool SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
@@ -351,4 +273,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
         return true;
     }
+
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 }
